@@ -61,8 +61,10 @@ CREATE TABLE IF NOT EXISTS orders (
     channel_id BIGINT,
     claimed_by BIGINT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
-    completed_at TIMESTAMPTZ
+    completed_at TIMESTAMPTZ,
+    rated INTEGER DEFAULT 0
 );
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS rated INTEGER DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS tickets (
     id SERIAL PRIMARY KEY,
