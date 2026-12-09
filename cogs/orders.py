@@ -4,13 +4,102 @@ from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone
 from config import ORDER_STATUSES
-from utils.embeds import build_order_embed, build_product_embed, apply_brand_footer
+from utils.embeds import build_order_embed, build_product_embed, build_feedback_embed, apply_brand_footer
 from utils.transcripts import generate_transcript_file
 from cogs.products import make_product_card_view
 
 # Cooldown tracker for Ping Staff: {channel_id: last_ping_timestamp}
 PING_COOLDOWNS: dict[int, float] = {}
 PING_COOLDOWN_SECONDS = 300
+
+
+class DMFeedbackCommentModal(discord.ui.Modal):
+    comment = discord.ui.TextInput(
+        label="Write a short review (optional)",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        placeholder="Fast delivery, trusted store! (Leave blank to submit star rating only)",
+        max_length=1000,
+    )
+
+    def __init__(self, bot, guild_id: int, order_id: int, stars: int, dm_message: discord.Message = None):
+        super().__init__(title=f"Rate Order #{order_id} ({stars}/5 ⭐)")
+        self.bot = bot
+        self.guild_id = guild_id
+        self.order_id = order_id
+        self.stars = stars
+        self.dm_message = dm_message
+
+    async def on_submit(self, interaction: discord.Interaction):
+        order = await self.bot.db.get_order(self.order_id, self.guild_id)
+        if not order:
+            return await interaction.response.send_message("❌ Order record not found.", ephemeral=True)
+        if order.get("rated"):
+            return await interaction.response.send_message("✅ You have already rated this order!", ephemeral=True)
+
+        guild = self.bot.get_guild(self.guild_id)
+        if not guild:
+            return await interaction.response.send_message("❌ Server not found.", ephemeral=True)
+
+        cfg = await self.bot.db.get_guild_config(self.guild_id)
+        comment_str = self.comment.value.strip() or f"Verified {self.stars}/5 star rating for Order #{self.order_id}."
+
+        await self.bot.db.update_order(self.order_id, rated=1)
+        await self.bot.db.add_feedback(
+            guild_id=self.guild_id,
+            user_id=interaction.user.id,
+            feedback_type="product",
+            target_name=order["product_title"],
+            rating=self.stars,
+            comment=comment_str,
+            custom_emoji=cfg.get("emoji_star", "⭐"),
+        )
+
+        embed = build_feedback_embed(
+            feedback_type="product",
+            target_name=order["product_title"],
+            rating=self.stars,
+            comment=comment_str,
+            user=interaction.user,
+            cfg=cfg,
+        )
+        embed.set_footer(text=f"{cfg.get('brand_name', 'Lootkhoj Store')} • Verified Purchase (Order #{self.order_id})")
+
+        ch_id = cfg["channels"].get("product_reviews") or cfg["channels"].get("store_reviews")
+        target_ch = guild.get_channel(ch_id) if ch_id else None
+        if target_ch:
+            try:
+                await target_ch.send(embed=embed)
+            except Exception:
+                pass
+
+        if self.dm_message:
+            try:
+                disabled_view = DMOrderRatingView(self.guild_id, self.order_id, disabled=True)
+                await self.dm_message.edit(view=disabled_view)
+            except Exception:
+                pass
+
+        await interaction.response.send_message(
+            f"✅ Thank you! Your **{self.stars}⭐** review for **{order['product_title']}** (Order `#{self.order_id}`) has been submitted!",
+            ephemeral=True,
+        )
+
+
+class DMOrderRatingView(discord.ui.View):
+    def __init__(self, guild_id: int, order_id: int, disabled: bool = False):
+        super().__init__(timeout=None)
+        for stars in range(1, 6):
+            self.add_item(
+                discord.ui.Button(
+                    label=f"{stars} ★",
+                    style=discord.ButtonStyle.success if stars >= 4 else (
+                        discord.ButtonStyle.primary if stars == 3 else discord.ButtonStyle.secondary
+                    ),
+                    custom_id=f"lk_rate:{guild_id}:{order_id}:{stars}",
+                    disabled=disabled,
+                )
+            )
 
 
 class OrderModal(discord.ui.Modal, title="Place Your Order"):
@@ -65,7 +154,6 @@ class OrderModal(discord.ui.Modal, title="Place Your Order"):
         unit_price = round(base_price * (100 - discount) / 100, 2)
         total_price = round(unit_price * qty, 2)
 
-        # Determine category for order channel
         cat_id = cfg["channels"].get("support_category")
         category = guild.get_channel(cat_id) if cat_id else None
         staff_role = guild.get_role(cfg["staff_role_id"]) if cfg.get("staff_role_id") else None
@@ -162,19 +250,87 @@ class OrderStatusSelect(discord.ui.Select):
         )
 
 
+class QuickBuyProductSelect(discord.ui.Select):
+    def __init__(self, bot, products: list[dict], cfg: dict):
+        self.bot = bot
+        self.cfg = cfg
+        currency = cfg.get("currency_symbol", "৳")
+        options = []
+        for p in products[:25]:
+            base = float(p["price"])
+            disc = int(p.get("discount_percent") or 0)
+            eff = round(base * (100 - disc) / 100, 2)
+            price_str = f"{currency}{eff:g}" + (f" (-{disc}%)" if disc else "")
+            stock_str = "Unlimited" if p["stock"] < 0 else f"{p['stock']} left"
+            options.append(
+                discord.SelectOption(
+                    label=f"{p['title']}"[:100],
+                    description=f"{price_str} • Stock: {stock_str} • ID #{p['id']}"[:100],
+                    value=str(p["id"]),
+                )
+            )
+        super().__init__(placeholder="Select a product to buy...", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        pid = int(self.values[0])
+        product = await self.bot.db.get_product(pid, interaction.guild_id)
+        if not product or not product["is_active"] or product["stock"] == 0:
+            return await interaction.response.send_message(
+                "❌ This product is no longer available or out of stock.", ephemeral=True
+            )
+        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
+        await interaction.response.send_modal(OrderModal(self.bot, product, cfg))
+
+
+class QuickBuyCatalogView(discord.ui.View):
+    def __init__(self, bot, products: list[dict], cfg: dict):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.add_item(QuickBuyProductSelect(bot, products, cfg))
+
+    @discord.ui.button(label="Enter ID Manually", style=discord.ButtonStyle.secondary, emoji="🔢")
+    async def manual_id(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(QuickBuyByIdModal(self.bot))
+
+
 class OrderPanelView(discord.ui.View):
     def __init__(self, bot):
         super().__init__(timeout=None)
         self.bot = bot
 
     @discord.ui.button(
-        label="Quick Buy (By ID)",
+        label="Quick Buy",
         style=discord.ButtonStyle.success,
         emoji="🛒",
         custom_id="lk_order_panel:buy",
     )
     async def quick_buy(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(QuickBuyByIdModal(self.bot))
+        products = await self.bot.db.list_products(interaction.guild_id, active_only=True)
+        available = [p for p in products if p["stock"] != 0]
+        if not available:
+            return await interaction.response.send_message(
+                "❌ No products are currently in stock. Please check back soon!", ephemeral=True
+            )
+        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
+        currency = cfg.get("currency_symbol", "৳")
+        lines = []
+        for p in available[:25]:
+            base = float(p["price"])
+            disc = int(p.get("discount_percent") or 0)
+            eff = round(base * (100 - disc) / 100, 2)
+            stock_txt = "♾️ Unlimited" if p["stock"] < 0 else f"`{p['stock']}`"
+            lines.append(f"{p.get('badge_emoji') or '✨'} **{p['title']}** — `{currency}{eff:g}` • Stock: {stock_txt}")
+        embed = discord.Embed(
+            title="🛒 Quick Buy — Available Products",
+            description="Choose a product from the dropdown menu below to place your order:\n\n" + "\n".join(lines),
+            color=cfg.get("theme_color", 0x7C3AED),
+        )
+        apply_brand_footer(embed, cfg, extra="Select a product below")
+        await interaction.response.send_message(
+            embed=embed,
+            view=QuickBuyCatalogView(self.bot, available, cfg),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="My Order Status",
@@ -262,7 +418,6 @@ class OrderTicketView(discord.ui.View):
             completed_at=datetime.now(timezone.utc),
         )
 
-        # Decrement product stock & sync highlighted message
         product = await self.bot.db.get_product(order["product_id"])
         if product and product["stock"] > 0:
             new_stock = max(0, product["stock"] - order["quantity"])
@@ -281,7 +436,6 @@ class OrderTicketView(discord.ui.View):
                     except Exception:
                         pass
 
-        # Assign Verified Customer role
         customer = interaction.guild.get_member(order["user_id"])
         if customer and cfg.get("customer_role_id"):
             c_role = interaction.guild.get_role(cfg["customer_role_id"])
@@ -298,90 +452,17 @@ class OrderTicketView(discord.ui.View):
             embed=embed,
         )
 
-        # Log to order-logs
         log_id = cfg["channels"].get("order_logs")
         if log_id:
             log_ch = interaction.guild.get_channel(log_id)
             if log_ch:
                 await log_ch.send(embed=embed)
 
-        # DM receipt
         if customer:
             try:
                 await customer.send(
-                    f"🎉 Your order **#{order['id']}** ({order['product_title']}) in **{interaction.guild.name}** is completed! "
-                    "Don't forget to leave a review in the feedback channel ⭐",
+                    f"🎉 Your order **#{order['id']}** ({order['product_title']}) in **{interaction.guild.name}** is completed!",
                     embed=embed,
                 )
-            except Exception:
-                pass
-
-    @discord.ui.button(
-        label="Update Status",
-        style=discord.ButtonStyle.primary,
-        emoji="🔄",
-        custom_id="lk_order:status",
-    )
-    async def update_status(self, interaction: discord.Interaction, button: discord.ui.Button):
-        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
-        if not self._is_staff(interaction, cfg):
-            return await interaction.response.send_message(
-                "❌ Only staff members can update order status.", ephemeral=True
-            )
-        order = await self.bot.db.get_order_by_channel(interaction.channel_id)
-        if not order:
-            return await interaction.response.send_message("❌ Order record not found.", ephemeral=True)
-        view = discord.ui.View(timeout=60)
-        view.add_item(OrderStatusSelect(self.bot, order["id"]))
-        await interaction.response.send_message("Choose the new status:", view=view, ephemeral=True)
-
-    @discord.ui.button(
-        label="Close Order",
-        style=discord.ButtonStyle.danger,
-        emoji="🔒",
-        custom_id="lk_order:close",
-    )
-    async def close_order(self, interaction: discord.Interaction, button: discord.ui.Button):
-        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
-        order = await self.bot.db.get_order_by_channel(interaction.channel_id)
-        if not self._is_staff(interaction, cfg) and (not order or order["user_id"] != interaction.user.id):
-            return await interaction.response.send_message("❌ Permission denied.", ephemeral=True)
-
-        await interaction.response.send_message("🔒 Generating transcript & closing order channel...")
-        transcript = await generate_transcript_file(
-            interaction.channel, f"Order #{order['id'] if order else 'Unknown'}"
-        )
-        log_id = cfg["channels"].get("order_logs")
-        if log_id:
-            log_ch = interaction.guild.get_channel(log_id)
-            if log_ch:
-                await log_ch.send(
-                    content=f"📋 Transcript for {interaction.channel.name} (Closed by {interaction.user.mention})",
-                    file=transcript,
-                )
-        await interaction.channel.delete(reason=f"Order closed by {interaction.user}")
-
-
-class OrdersCog(commands.Cog):
-    def __init__(self, bot):
-        self.bot = bot
-
-    order_group = app_commands.Group(name="order", description="Order management & status lookup")
-
-    @order_group.command(name="status", description="Check the status of an order by Order ID.")
-    async def order_status(self, interaction: discord.Interaction, order_id: int):
-        order = await self.bot.db.get_order(order_id, interaction.guild_id)
-        if not order:
-            return await interaction.response.send_message("❌ Order not found.", ephemeral=True)
-        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
-        if order["user_id"] != interaction.user.id and not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message(
-                "❌ You can only view your own orders.", ephemeral=True
-            )
-        product = await self.bot.db.get_product(order["product_id"])
-        embed = build_order_embed(order, product, cfg)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-async def setup(bot):
-    await bot.add_cog(OrdersCog(bot))
+                rate_embed = discord.Embed(
+                    title=f"{cfg.ge
