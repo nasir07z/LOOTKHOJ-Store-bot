@@ -465,4 +465,117 @@ class OrderTicketView(discord.ui.View):
                     embed=embed,
                 )
                 rate_embed = discord.Embed(
-                    title=f"{cfg.ge
+                    title=f"{cfg.get('emoji_star', '⭐')} Rate Your Order #{order['id']}",
+                    description=(
+                        f"Thanks for shopping at **{cfg.get('brand_name', interaction.guild.name)}**!\n"
+                        f"How was your experience with **{order['product_title']}**?\n\n"
+                        "Tap a star rating below (**1–5**) to submit your verified review!"
+                    ),
+                    color=cfg.get("theme_color", 0x7C3AED),
+                )
+                apply_brand_footer(rate_embed, cfg, extra="Tap 1★ to 5★ below")
+                await customer.send(
+                    embed=rate_embed,
+                    view=DMOrderRatingView(interaction.guild_id, order["id"]),
+                )
+            except Exception:
+                pass
+
+    @discord.ui.button(
+        label="Update Status",
+        style=discord.ButtonStyle.primary,
+        emoji="🔄",
+        custom_id="lk_order:status",
+    )
+    async def update_status(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
+        if not self._is_staff(interaction, cfg):
+            return await interaction.response.send_message(
+                "❌ Only staff members can update order status.", ephemeral=True
+            )
+        order = await self.bot.db.get_order_by_channel(interaction.channel_id)
+        if not order:
+            return await interaction.response.send_message("❌ Order record not found.", ephemeral=True)
+        view = discord.ui.View(timeout=60)
+        view.add_item(OrderStatusSelect(self.bot, order["id"]))
+        await interaction.response.send_message("Choose the new status:", view=view, ephemeral=True)
+
+    @discord.ui.button(
+        label="Close Order",
+        style=discord.ButtonStyle.danger,
+        emoji="🔒",
+        custom_id="lk_order:close",
+    )
+    async def close_order(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
+        order = await self.bot.db.get_order_by_channel(interaction.channel_id)
+        if not self._is_staff(interaction, cfg) and (not order or order["user_id"] != interaction.user.id):
+            return await interaction.response.send_message("❌ Permission denied.", ephemeral=True)
+
+        await interaction.response.send_message("🔒 Generating transcript & closing order channel...")
+        transcript = await generate_transcript_file(
+            interaction.channel, f"Order #{order['id'] if order else 'Unknown'}"
+        )
+        log_id = cfg["channels"].get("order_logs")
+        if log_id:
+            log_ch = interaction.guild.get_channel(log_id)
+            if log_ch:
+                await log_ch.send(
+                    content=f"📋 Transcript for {interaction.channel.name} (Closed by {interaction.user.mention})",
+                    file=transcript,
+                )
+        await interaction.channel.delete(reason=f"Order closed by {interaction.user}")
+
+
+class OrdersCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        if interaction.type != discord.InteractionType.component:
+            return
+        cid = (interaction.data or {}).get("custom_id", "")
+        if not cid.startswith("lk_rate:"):
+            return
+        try:
+            _, guild_id_s, order_id_s, stars_s = cid.split(":")
+            guild_id = int(guild_id_s)
+            order_id = int(order_id_s)
+            stars = int(stars_s)
+        except Exception:
+            return
+
+        order = await self.bot.db.get_order(order_id, guild_id)
+        if not order:
+            return await interaction.response.send_message("❌ Order not found.", ephemeral=True)
+        if order.get("rated"):
+            return await interaction.response.send_message(
+                "✅ You have already submitted a rating for this order!", ephemeral=True
+            )
+        if order["user_id"] != interaction.user.id:
+            return await interaction.response.send_message("❌ This rating prompt is not for your account.", ephemeral=True)
+
+        await interaction.response.send_modal(
+            DMFeedbackCommentModal(self.bot, guild_id, order_id, stars, interaction.message)
+        )
+
+    order_group = app_commands.Group(name="order", description="Order management & status lookup")
+
+    @order_group.command(name="status", description="Check the status of an order by Order ID.")
+    async def order_status(self, interaction: discord.Interaction, order_id: int):
+        order = await self.bot.db.get_order(order_id, interaction.guild_id)
+        if not order:
+            return await interaction.response.send_message("❌ Order not found.", ephemeral=True)
+        cfg = await self.bot.db.get_guild_config(interaction.guild_id)
+        if order["user_id"] != interaction.user.id and not interaction.user.guild_permissions.manage_guild:
+            return await interaction.response.send_message(
+                "❌ You can only view your own orders.", ephemeral=True
+            )
+        product = await self.bot.db.get_product(order["product_id"])
+        embed = build_order_embed(order, product, cfg)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(OrdersCog(bot))
