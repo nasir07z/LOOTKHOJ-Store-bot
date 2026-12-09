@@ -507,12 +507,6 @@ class OrderTicketView(discord.ui.View):
         emoji="🔒",
         custom_id="lk_order:close",
     )
-   @discord.ui.button(
-        label="Close Order",
-        style=discord.ButtonStyle.danger,
-        emoji="🔒",
-        custom_id="lk_order:close",
-    )
     async def close_order(self, interaction: discord.Interaction, button: discord.ui.Button):
         cfg = await self.bot.db.get_guild_config(interaction.guild_id)
         order = await self.bot.db.get_order_by_channel(interaction.channel_id)
