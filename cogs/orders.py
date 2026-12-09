@@ -1,11 +1,12 @@
+import io
 import time
 import discord
 from discord import app_commands
 from discord.ext import commands
 from datetime import datetime, timezone
-from config import ORDER_STATUSES
+from config import ORDER_STATUSES, PRODUCT_CATEGORIES
 from utils.embeds import build_order_embed, build_product_embed, build_feedback_embed, apply_brand_footer
-from utils.transcripts import generate_transcript_file
+from utils.transcripts import generate_html_transcript_bytes
 from cogs.products import make_product_card_view
 
 # Cooldown tracker for Ping Staff: {channel_id: last_ping_timestamp}
