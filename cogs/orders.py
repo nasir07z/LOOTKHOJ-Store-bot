@@ -507,24 +507,98 @@ class OrderTicketView(discord.ui.View):
         emoji="🔒",
         custom_id="lk_order:close",
     )
+   @discord.ui.button(
+        label="Close Order",
+        style=discord.ButtonStyle.danger,
+        emoji="🔒",
+        custom_id="lk_order:close",
+    )
     async def close_order(self, interaction: discord.Interaction, button: discord.ui.Button):
         cfg = await self.bot.db.get_guild_config(interaction.guild_id)
         order = await self.bot.db.get_order_by_channel(interaction.channel_id)
         if not self._is_staff(interaction, cfg) and (not order or order["user_id"] != interaction.user.id):
             return await interaction.response.send_message("❌ Permission denied.", ephemeral=True)
 
-        await interaction.response.send_message("🔒 Generating transcript & closing order channel...")
-        transcript = await generate_transcript_file(
-            interaction.channel, f"Order #{order['id'] if order else 'Unknown'}"
+        await interaction.response.send_message("🔒 Generating HTML transcript & closing order channel...")
+        order_label = f"Order #{order['id']}" if order else interaction.channel.name
+        brand_name = cfg.get("brand_name") or interaction.guild.name
+        raw_html = await generate_html_transcript_bytes(
+            interaction.channel,
+            title=f"{order_label} — Transaction Record",
+            subtitle=f"{brand_name} • Official Deal Transcript",
         )
+        filename = f"transcript-{interaction.channel.name}.html"
+
+        is_completed = bool(order and order.get("status") == "completed")
+        status_line = "✅ Completed" if is_completed else f"🔒 Closed ({ORDER_STATUSES.get(order['status'], order['status']) if order else 'Closed'})"
+        embed_color = 0x22C55E if is_completed else cfg.get("theme_color", 0x7C3AED)
+
+        customer = interaction.guild.get_member(order["user_id"]) if order else None
+        handler = interaction.guild.get_member(order["claimed_by"]) if (order and order.get("claimed_by")) else None
+        product = await self.bot.db.get_product(order["product_id"]) if order else None
+        cat_key = product["category"] if product else ""
+        cat_label = PRODUCT_CATEGORIES.get(cat_key, {}).get("label", cat_key or "Store Item")
+        currency = cfg.get("currency_symbol", "৳")
+
+        opened_ts = int((order["created_at"] if order and order.get("created_at") else interaction.channel.created_at).timestamp())
+        closed_ts = int(datetime.now(timezone.utc).timestamp())
+
+        client_str = f"{customer.mention} • `{customer.id}`" if customer else (f"<@{order['user_id']}> • `{order['user_id']}`" if order else "Unknown")
+        handler_str = f"{handler.mention} • `{handler.id}`" if handler else f"{interaction.user.mention} • `{interaction.user.id}`"
+
+        desc_parts = [
+            "**👥 Participants**",
+            f"**Client:** {client_str}",
+            f"**Handler:** {handler_str}",
+            f"**Closed by:** {interaction.user.mention}",
+            "",
+            "**💎 Deal**",
+            f"**Category:** {cat_label}",
+            f"**Product:** {order['product_title'] if order else 'N/A'}",
+            f"**Quantity:** `{order['quantity'] if order else 1}`",
+            f"**Payment:** {order['payment_method'] if order else 'N/A'} (`{currency}{order['total_price']:,.2f}`)" if order else "**Payment:** N/A",
+            "",
+            "**🎫 Ticket**",
+            f"**Status:** {status_line}",
+            f"**Order ID:** `#{order['id']}`" if order else f"**Channel:** `{interaction.channel.name}`",
+            f"**Opened:** <t:{opened_ts}:f>",
+            f"**Closed:** <t:{closed_ts}:f>",
+            "",
+            "**📄 Transcript**",
+            "Open or download the HTML file below.",
+        ]
+
+        summary_embed = discord.Embed(
+            title="🟢 Transaction completed" if is_completed else "🔒 Order Transcript",
+            description="\n".join(desc_parts),
+            color=embed_color,
+        )
+        guild_icon = interaction.guild.icon.url if interaction.guild.icon else None
+        summary_embed.set_author(name=f"{brand_name} • Transcript", icon_url=guild_icon)
+        if customer:
+            summary_embed.set_thumbnail(url=customer.display_avatar.url)
+        if cfg.get("banner_url") and (cfg["banner_url"].startswith("http://") or cfg["banner_url"].startswith("https://")):
+            summary_embed.set_image(url=cfg["banner_url"])
+        apply_brand_footer(summary_embed, cfg, extra="Official Deal Record")
+
         log_id = cfg["channels"].get("order_logs")
         if log_id:
             log_ch = interaction.guild.get_channel(log_id)
             if log_ch:
                 await log_ch.send(
-                    content=f"📋 Transcript for {interaction.channel.name} (Closed by {interaction.user.mention})",
-                    file=transcript,
+                    embed=summary_embed,
+                    file=discord.File(io.BytesIO(raw_html), filename=filename),
                 )
+
+        if customer:
+            try:
+                await customer.send(
+                    embed=summary_embed,
+                    file=discord.File(io.BytesIO(raw_html), filename=filename),
+                )
+            except Exception:
+                pass
+
         await interaction.channel.delete(reason=f"Order closed by {interaction.user}")
 
 
