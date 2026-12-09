@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js",
+    "start": "tsx src/index.ts",
+    "deploy": "tsx src/deploy-commands.ts",
     "deploy:commands": "tsx src/deploy-commands.ts"
   },
   "dependencies": {
@@ -20,8 +21,4 @@
     "tsx": "^4.19.3",
     "typescript": "^5.7.3"
   }
-  "scripts": {
-  "deploy": "tsx src/deploy-commands.ts",
-  "start": "tsx src/index.ts"
-}
 }
